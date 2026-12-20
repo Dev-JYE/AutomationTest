@@ -10,6 +10,11 @@ from urllib.request import Request, urlopen
 # 설정 (채널 ID: 남궁혁)
 CHANNEL_ID = "2cc562e9370970d567c1a25c5c7d0e77"
 API_URL = f"https://api.chzzk.naver.com/service/v2/channels/{CHANNEL_ID}/live-detail"
+YOUTUBE_CHANNEL_ID = "UCRLoyYlPR9ufzlbeI9lLDqg"
+YOUTUBE_HANDLE = "@남궁혁"
+YOUTUBE_CHANNEL_URL = f"https://www.youtube.com/channel/{YOUTUBE_CHANNEL_ID}"
+YOUTUBE_LIVE_URL = f"{YOUTUBE_CHANNEL_URL}/live"
+
 START_CHECK_INTERVAL_SECONDS = 60   # 방송 시작 전 탐지 간격 (1분)
 LIVE_CHECK_INTERVAL_SECONDS = 300   # 방송 중 탐지 간격 (5분)
 SAME_TITLE_LIMIT = 3                # 동일 제목 연속 감지 횟수 제한
@@ -20,6 +25,10 @@ DISCORD_WEBHOOK_URL = os.environ.get("DISCORD_WEBHOOK_URL", "").strip()
 
 HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
+}
+YOUTUBE_HEADERS = {
+    **HEADERS,
+    "Accept-Language": "ko-KR,ko;q=0.9,en-US;q=0.8,en;q=0.7",
 }
 
 
@@ -35,14 +44,112 @@ def get_live_info():
             now = datetime.now().strftime("%H:%M:%S")
             if attempt < len(retry_delays):
                 delay = retry_delays[attempt]
-                print(f"[{now}] API 에러: {e} ({delay}초 후 재시도)")
+                print(f"[{now}] 치지직 API 에러: {e} ({delay}초 후 재시도)")
                 time.sleep(delay)
             else:
-                print(f"[{now}] API 에러: {e} (재시도 횟수 초과, 다음 주기에 다시 시도)")
+                print(f"[{now}] 치지직 API 에러: {e} (재시도 횟수 초과, 다음 주기에 다시 시도)")
     return None
 
 
-def send_discord(title, description, color, channel_name, old_title=None, new_title=None, content=None, plain_text=False):
+def _extract_player_response(html):
+    """Extract ytInitialPlayerResponse JSON object from a YouTube HTML page."""
+    marker = "ytInitialPlayerResponse"
+    idx = html.find(marker)
+    if idx == -1:
+        return None
+    brace_idx = html.find("{", idx)
+    if brace_idx == -1:
+        return None
+    try:
+        data, _ = json.JSONDecoder().raw_decode(html, brace_idx)
+        return data if isinstance(data, dict) else None
+    except json.JSONDecodeError:
+        return None
+
+
+def get_youtube_live_info(live_url=YOUTUBE_LIVE_URL):
+    """Return normalized YouTube Live status dict, or None on fetch/parse error."""
+    retry_delays = (5, 10, 20)
+    for attempt in range(len(retry_delays) + 1):
+        try:
+            request = Request(live_url, headers=YOUTUBE_HEADERS)
+            with urlopen(request, timeout=15) as response:
+                final_url = getattr(response, "url", live_url)
+                if "consent.youtube.com" in final_url:
+                    now = datetime.now().strftime("%H:%M:%S")
+                    print(f"[{now}] 유튜브 동의 페이지 리다이렉트 감지 (다음 주기에 다시 시도)")
+                    return None
+                html = response.read().decode("utf-8", errors="replace")
+
+            player_response = _extract_player_response(html)
+            if player_response is None:
+                if "ytInitialData" in html:
+                    return {
+                        "status": "CLOSE",
+                        "liveTitle": "",
+                        "videoId": None,
+                        "channelName": "남궁혁",
+                    }
+                raise ValueError("유튜브 페이지 파싱 실패")
+
+            vd = player_response.get("videoDetails") or {}
+            mf = (player_response.get("microformat") or {}).get("playerMicroformatRenderer") or {}
+            lbd = mf.get("liveBroadcastDetails") or {}
+            is_live = bool(vd.get("isLive")) and bool(lbd.get("isLiveNow", vd.get("isLive")))
+            return {
+                "status": "OPEN" if is_live else "CLOSE",
+                "liveTitle": (vd.get("title") or "").strip() if is_live else "",
+                "videoId": vd.get("videoId"),
+                "channelName": (vd.get("author") or "남궁혁").strip(),
+            }
+        except Exception as e:
+            now = datetime.now().strftime("%H:%M:%S")
+            if attempt < len(retry_delays):
+                delay = retry_delays[attempt]
+                print(f"[{now}] 유튜브 조회 에러: {e} ({delay}초 후 재시도)")
+                time.sleep(delay)
+            else:
+                print(f"[{now}] 유튜브 조회 에러: {e} (재시도 횟수 초과, 다음 주기에 다시 시도)")
+    return None
+
+
+def fetch_platform_status(platform_key):
+    """Fetch normalized {status, liveTitle, channelName, watchUrl} for a platform."""
+    if platform_key == "chzzk":
+        content = get_live_info()
+        if not content:
+            return None
+        return {
+            "status": content.get("status", ""),
+            "liveTitle": (content.get("liveTitle") or "").strip(),
+            "channelName": content.get("channel", {}).get("channelName", "") or "남궁혁",
+            "watchUrl": f"https://chzzk.naver.com/live/{CHANNEL_ID}",
+        }
+
+    content = get_youtube_live_info()
+    if not content:
+        return None
+    video_id = content.get("videoId")
+    watch_url = f"https://www.youtube.com/watch?v={video_id}" if video_id else YOUTUBE_LIVE_URL
+    return {
+        "status": content.get("status", ""),
+        "liveTitle": (content.get("liveTitle") or "").strip(),
+        "channelName": content.get("channelName") or "남궁혁",
+        "watchUrl": watch_url,
+    }
+
+
+def send_discord(
+    title,
+    description,
+    color,
+    channel_name,
+    old_title=None,
+    new_title=None,
+    content=None,
+    plain_text=False,
+    link_value=None,
+):
     if not DISCORD_WEBHOOK_URL:
         print("       >> [Discord] DISCORD_WEBHOOK_URL 환경변수가 설정되지 않아 전송할 수 없습니다.")
         return False
@@ -57,7 +164,7 @@ def send_discord(title, description, color, channel_name, old_title=None, new_ti
 
     fields.append({
         "name": "방송 링크",
-        "value": f"[치지직 바로가기](https://chzzk.naver.com/live/{CHANNEL_ID})",
+        "value": link_value or f"[치지직 바로가기](https://chzzk.naver.com/live/{CHANNEL_ID})",
         "inline": False
     })
 
@@ -66,7 +173,7 @@ def send_discord(title, description, color, channel_name, old_title=None, new_ti
         "description": description,
         "color": color,
         "fields": fields,
-        "footer": {"text": "치지직 실시간 감지기"},
+        "footer": {"text": "치지직 · 유튜브 실시간 감지기"},
         "timestamp": datetime.now(timezone.utc).isoformat()
     }
     try:
@@ -207,6 +314,35 @@ def manual_hotkey_listener(monitor_state):
             send_manual_title_change(monitor_state)
 
 
+PLATFORMS = (
+    {
+        "key": "chzzk",
+        "label": "치지직",
+        "start_emoji": "🥟",
+        "default_url": f"https://chzzk.naver.com/live/{CHANNEL_ID}",
+    },
+    {
+        "key": "youtube",
+        "label": "유튜브",
+        "start_emoji": "▶️",
+        "default_url": YOUTUBE_LIVE_URL,
+    },
+)
+
+
+def _format_link(label, url):
+    return f"[{label} 바로가기]({url})"
+
+
+def _record_title(broadcast_titles, monitor_state, title):
+    if not title:
+        return
+    if title not in broadcast_titles:
+        broadcast_titles.append(title)
+        with monitor_state["lock"]:
+            monitor_state["broadcast_titles"] = list(broadcast_titles)
+
+
 def main():
     if not DISCORD_WEBHOOK_URL:
         print("[오류] DISCORD_WEBHOOK_URL 환경변수가 설정되지 않았습니다.")
@@ -214,8 +350,9 @@ def main():
         sys.exit(1)
 
     print("=" * 50)
-    print(" 치지직(CHZZK) 방송 감지기")
-    print(f" 채널 ID      : {CHANNEL_ID}")
+    print(" 치지직 · 유튜브 방송 감지기")
+    print(f" 치지직 ID    : {CHANNEL_ID}")
+    print(f" 유튜브 채널  : {YOUTUBE_HANDLE} ({YOUTUBE_CHANNEL_ID})")
     print(" 디스코드 알림: 활성화")
     print(f" 확인 주기    : 시작 전 {START_CHECK_INTERVAL_SECONDS}초(1분) / 방송 중 {LIVE_CHECK_INTERVAL_SECONDS}초(5분)")
     print(f" 시작 대기    : 방송 미진행 시 최대 {INITIAL_WAIT_MINUTES}분 대기")
@@ -231,37 +368,132 @@ def main():
     }
     threading.Thread(target=manual_hotkey_listener, args=(monitor_state,), daemon=True).start()
 
-    last_title = None
-    was_open = False        # 이전에 방송이 열렸던 적이 있는지 여부
-    same_title_count = 0    # 동일 제목 연속 감지 카운트
+    states = {
+        cfg["key"]: {
+            "was_open": False,
+            "is_open": False,
+            "last_title": None,
+            "watch_url": cfg["default_url"],
+            "channel_name": "남궁혁",
+        }
+        for cfg in PLATFORMS
+    }
+
+    same_title_count = 0
     broadcast_date = None
     broadcast_titles = []
     wait_started_at = time.monotonic()
     initial_wait_seconds = INITIAL_WAIT_MINUTES * 60
 
     while True:
-        content = get_live_info()
+        with monitor_state["lock"]:
+            if monitor_state["last_title"] is not None:
+                states["chzzk"]["last_title"] = monitor_state["last_title"]
+            same_title_count = monitor_state["same_title_count"]
 
-        if content:
-            current_title = (content.get("liveTitle") or "").strip()
-            channel_name = content.get("channel", {}).get("channelName", "")
-            status = content.get("status", "")
-            now = datetime.now().strftime("%H:%M:%S")
+        now = datetime.now().strftime("%H:%M:%S")
+        activity_this_cycle = False
+        closed_this_cycle = []
+
+        for cfg in PLATFORMS:
+            key = cfg["key"]
+            label = cfg["label"]
+            state = states[key]
+            info = fetch_platform_status(key)
+
+            if not info:
+                print(f"[{now}] {label} 응답 없음. 재시도 대기 중...")
+                continue
+
+            current_title = info["liveTitle"]
+            channel_name = info["channelName"]
+            status = info["status"]
+            watch_url = info["watchUrl"]
+            state["channel_name"] = channel_name
 
             if status == "CLOSE":
-                if was_open:
-                    # 종료 알림과 당일 제목 요약을 먼저 보내고, 1시간 뒤 다시보기 요약을 보냅니다.
+                if state["is_open"]:
+                    state["is_open"] = False
+                    closed_this_cycle.append((cfg, state))
+
+            elif status == "OPEN":
+                state["is_open"] = True
+                state["watch_url"] = watch_url
+                link_value = _format_link(label, watch_url)
+
+                if not state["was_open"]:
+                    state["was_open"] = True
+                    if broadcast_date is None:
+                        broadcast_date = datetime.now()
+                        monitor_state["broadcast_date"] = broadcast_date
+                    _record_title(broadcast_titles, monitor_state, current_title)
                     now_full = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-                    print(f"\n[{now_full}] 방송이 종료되었습니다. 감시를 종료합니다.")
-                    end_summary = build_replay_summary(broadcast_date, broadcast_titles, None)
+                    print(f"\n[{now_full}] ★ {label} 방송 시작 감지! ★ [{channel_name}] {current_title}")
                     send_discord(
-                        title="📴 방송 종료",
+                        title=f"{cfg['start_emoji']} 남궁혁 방송시작! ({label})",
+                        description="사관봇이 일하는 중입니다 💪",
+                        color=5763719,  # 초록색
+                        channel_name=channel_name,
+                        new_title=current_title,
+                        link_value=link_value,
+                    )
+                    state["last_title"] = current_title
+                    if key == "chzzk":
+                        with monitor_state["lock"]:
+                            monitor_state["last_title"] = current_title
+                    activity_this_cycle = True
+
+                elif current_title != state["last_title"]:
+                    _record_title(broadcast_titles, monitor_state, current_title)
+                    now_full = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                    print(f"\n[{now_full}] ★ {label} 방송 제목 변동 감지! ★")
+                    print(f"       [이전] {state['last_title']}")
+                    print(f"       [변경] {current_title}")
+                    send_discord(
+                        title=f"📢 방송 제목 변경! ({label})",
+                        description="방송 제목이 변경되었습니다.",
+                        color=5814783,  # 보라색
+                        channel_name=channel_name,
+                        old_title=state["last_title"],
+                        new_title=current_title,
+                        link_value=link_value,
+                    )
+                    state["last_title"] = current_title
+                    if key == "chzzk":
+                        with monitor_state["lock"]:
+                            monitor_state["last_title"] = current_title
+                    activity_this_cycle = True
+
+        any_open = any(s["is_open"] for s in states.values())
+        any_was_open = any(s["was_open"] for s in states.values())
+
+        if closed_this_cycle:
+            now_full = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            if any_open:
+                for cfg, state in closed_this_cycle:
+                    print(f"\n[{now_full}] {cfg['label']} 방송이 종료되었습니다. (다른 플랫폼 감시 계속)")
+                    send_discord(
+                        title=f"📴 방송 종료 ({cfg['label']})",
+                        description=f"{cfg['label']} 방송이 종료되었습니다.",
+                        color=9807270,  # 회색
+                        channel_name=state["channel_name"],
+                        link_value=_format_link(cfg["label"], state["watch_url"]),
+                    )
+            else:
+                print(f"\n[{now_full}] 방송이 종료되었습니다. 감시를 종료합니다.")
+                end_summary = build_replay_summary(broadcast_date, broadcast_titles, None)
+                for idx, (cfg, state) in enumerate(closed_this_cycle):
+                    is_last = idx == len(closed_this_cycle) - 1
+                    send_discord(
+                        title=f"📴 방송 종료 ({cfg['label']})",
                         description="방송이 종료되었습니다.",
                         color=9807270,  # 회색
-                        channel_name=channel_name,
-                        content=end_summary
+                        channel_name=state["channel_name"],
+                        content=end_summary if is_last else None,
+                        link_value=_format_link(cfg["label"], state["watch_url"]),
                     )
-                    print("방송 종료 1시간 후 다시보기 요약을 전송합니다.")
+                if states["chzzk"]["was_open"]:
+                    print("방송 종료 1시간 후 치지직 다시보기 요약을 전송합니다.")
                     time.sleep(3600)
                     replay_url = get_replay_url(broadcast_date)
                     summary = build_replay_summary(broadcast_date, broadcast_titles, replay_url)
@@ -269,108 +501,70 @@ def main():
                         title="📼 당일 라이브 다시보기",
                         description="방송 제목 기록과 다시보기 링크입니다.",
                         color=9807270,
-                        channel_name=channel_name,
+                        channel_name=states["chzzk"]["channel_name"],
                         content=summary,
-                        plain_text=True
+                        plain_text=True,
                     )
-                    sys.exit(0)
-                else:
-                    # 아직 방송이 시작 안 된 상태 → 일정 시간 대기 후에도 미진행이면 종료
-                    elapsed = time.monotonic() - wait_started_at
-                    if elapsed < initial_wait_seconds:
-                        remaining_min = max(1, int((initial_wait_seconds - elapsed + 59) // 60))
-                        print(f"[{now}] 방송 대기 중... (최대 {INITIAL_WAIT_MINUTES}분 대기, 약 {remaining_min}분 남음)")
-                    else:
-                        now_full = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-                        print(f"[{now_full}] {INITIAL_WAIT_MINUTES}분 동안 방송이 시작되지 않아 프로그램을 종료합니다.")
-                        send_discord(
-                            title="📴 현재 방송이 진행중이 아닙니다.",
-                            description=f"{INITIAL_WAIT_MINUTES}분 동안 방송이 시작되지 않아 감지기를 종료합니다.",
-                            color=9807270,  # 회색
-                            channel_name=channel_name
-                        )
-                        sys.exit(0)
+                sys.exit(0)
 
-            elif status == "OPEN":
+        if any_open:
+            if activity_this_cycle:
+                same_title_count = 1
                 with monitor_state["lock"]:
-                    last_title = monitor_state["last_title"]
-                    same_title_count = monitor_state["same_title_count"]
-                if not was_open:
-                    # 방송 새로 시작 감지!
-                    was_open = True
-                    same_title_count = 1
-                    broadcast_date = datetime.now()
-                    monitor_state["broadcast_date"] = broadcast_date
-                    if current_title:
-                        broadcast_titles.append(current_title)
-                        monitor_state["broadcast_titles"] = broadcast_titles
-                    now_full = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-                    print(f"\n[{now_full}] ★ 방송 시작 감지! ★ [{channel_name}] {current_title}")
-                    send_discord(
-                        title="🥟 남궁혁 방송시작!",
-                        description="사관봇이 일하는 중입니다 💪",
-                        color=5763719,  # 초록색
-                        channel_name=channel_name,
-                        new_title=current_title
+                    monitor_state["same_title_count"] = same_title_count
+            else:
+                same_title_count += 1
+                with monitor_state["lock"]:
+                    monitor_state["same_title_count"] = same_title_count
+                active_summary = " | ".join(
+                    f"{cfg['label']}: {states[cfg['key']]['last_title']}"
+                    for cfg in PLATFORMS
+                    if states[cfg["key"]]["is_open"]
+                )
+                print(f"[{now}] 감시 중 ({same_title_count}/{SAME_TITLE_LIMIT}): {active_summary}")
+
+                if same_title_count >= SAME_TITLE_LIMIT:
+                    print(f"\n[{now}] 동일 제목이 {SAME_TITLE_LIMIT}회 감지되어 1시간 동안 대기합니다.")
+                    active_links = " / ".join(
+                        _format_link(cfg["label"], states[cfg["key"]]["watch_url"])
+                        for cfg in PLATFORMS
+                        if states[cfg["key"]]["is_open"]
                     )
-                    last_title = current_title
-                    with monitor_state["lock"]:
-                        monitor_state["last_title"] = current_title
-                        monitor_state["same_title_count"] = same_title_count
-
-                elif current_title != last_title:
-                    # 방송 중 제목 변경 감지
-                    same_title_count = 1
-                    if current_title:
-                        broadcast_titles.append(current_title)
-                        monitor_state["broadcast_titles"] = broadcast_titles
-                    now_full = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-                    print(f"\n[{now_full}] ★ 방송 제목 변동 감지! ★")
-                    print(f"       [이전] {last_title}")
-                    print(f"       [변경] {current_title}")
                     send_discord(
-                        title="📢 방송 제목 변경!",
-                        description="방송 제목이 변경되었습니다.",
-                        color=5814783,  # 보라색
-                        channel_name=channel_name,
-                        old_title=last_title,
-                        new_title=current_title
+                        title="⏳ 잠시 휴식 중",
+                        description=f"동일한 제목으로 {SAME_TITLE_LIMIT}번 감지되어 1시간 동안 감지를 일시 중단합니다.",
+                        color=15844367,  # 주황색
+                        channel_name="남궁혁",
+                        new_title=active_summary,
+                        link_value=active_links,
                     )
-                    last_title = current_title
+                    time.sleep(3600)
+                    same_title_count = 0
                     with monitor_state["lock"]:
-                        monitor_state["last_title"] = current_title
-                        monitor_state["same_title_count"] = same_title_count
+                        monitor_state["same_title_count"] = 0
+                    print(f"[{datetime.now().strftime('%H:%M:%S')}] 1시간 대기 완료. 감지를 재개합니다.")
+                    continue
+        elif not any_was_open:
+            elapsed = time.monotonic() - wait_started_at
+            if elapsed < initial_wait_seconds:
+                remaining_min = max(1, int((initial_wait_seconds - elapsed + 59) // 60))
+                print(f"[{now}] 방송 대기 중... (최대 {INITIAL_WAIT_MINUTES}분 대기, 약 {remaining_min}분 남음)")
+            else:
+                now_full = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                print(f"[{now_full}] {INITIAL_WAIT_MINUTES}분 동안 방송이 시작되지 않아 프로그램을 종료합니다.")
+                combined_links = " / ".join(
+                    _format_link(cfg["label"], cfg["default_url"]) for cfg in PLATFORMS
+                )
+                send_discord(
+                    title="📴 현재 방송이 진행중이 아닙니다.",
+                    description=f"{INITIAL_WAIT_MINUTES}분 동안 치지직·유튜브 방송이 시작되지 않아 감지기를 종료합니다.",
+                    color=9807270,  # 회색
+                    channel_name="남궁혁",
+                    link_value=combined_links,
+                )
+                sys.exit(0)
 
-                else:
-                    # 동일한 제목이 유지되는 경우
-                    same_title_count += 1
-                    with monitor_state["lock"]:
-                        monitor_state["same_title_count"] = same_title_count
-                    print(f"[{now}] 감시 중 ({same_title_count}/{SAME_TITLE_LIMIT}): {current_title}")
-
-                    # 동일 제목이 제한 횟수만큼 감지된 경우
-                    if same_title_count >= SAME_TITLE_LIMIT:
-                        print(f"\n[{now}] 동일 제목이 {SAME_TITLE_LIMIT}회 감지되어 1시간 동안 대기합니다.")
-                        send_discord(
-                            title="⏳ 잠시 휴식 중",
-                            description=f"동일한 제목으로 {SAME_TITLE_LIMIT}번 감지되어 1시간 동안 감지를 일시 중단합니다.",
-                            color=15844367,  # 주황색
-                            channel_name=channel_name,
-                            new_title=current_title
-                        )
-                        # 1시간(3600초) 대기 후 카운트 초기화
-                        time.sleep(3600)
-                        same_title_count = 0
-                        with monitor_state["lock"]:
-                            monitor_state["same_title_count"] = 0
-                        print(f"[{datetime.now().strftime('%H:%M:%S')}] 1시간 대기 완료. 감지를 재개합니다.")
-                        continue
-
-        else:
-            now = datetime.now().strftime("%H:%M:%S")
-            print(f"[{now}] API 응답 없음. 재시도 대기 중...")
-
-        time.sleep(LIVE_CHECK_INTERVAL_SECONDS if was_open else START_CHECK_INTERVAL_SECONDS)
+        time.sleep(LIVE_CHECK_INTERVAL_SECONDS if any_was_open else START_CHECK_INTERVAL_SECONDS)
 
 
 def launch_gui():
@@ -379,12 +573,12 @@ def launch_gui():
     from tkinter import messagebox
 
     root = tk.Tk()
-    root.title("치지직 방송 감지기")
+    root.title("치지직 · 유튜브 방송 감지기")
     root.geometry("380x170")
     root.resizable(False, False)
     status = tk.StringVar(value="버튼을 누르면 방송 감지를 시작합니다.")
 
-    tk.Label(root, text="치지직 방송 감지기", font=("맑은 고딕", 15, "bold")).pack(pady=(22, 8))
+    tk.Label(root, text="치지직 · 유튜브 방송 감지기", font=("맑은 고딕", 15, "bold")).pack(pady=(22, 8))
     tk.Label(root, textvariable=status, wraplength=340).pack(pady=4)
 
     def start_monitor():
@@ -394,8 +588,14 @@ def launch_gui():
         def run():
             try:
                 main()
+            except SystemExit as exc:
+                if exc.code in (None, 0):
+                    root.after(0, lambda: status.set("감지가 종료되었습니다."))
+                else:
+                    root.after(0, lambda: status.set("오류로 인해 감지가 종료되었습니다."))
+                root.after(0, lambda: button.config(state="normal"))
             except Exception as exc:
-                root.after(0, lambda: messagebox.showerror("실행 오류", str(exc), parent=root))
+                root.after(0, lambda err=exc: messagebox.showerror("실행 오류", str(err), parent=root))
                 root.after(0, lambda: status.set("실행 중 오류가 발생했습니다."))
                 root.after(0, lambda: button.config(state="normal"))
 
