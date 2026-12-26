@@ -5,6 +5,7 @@ import threading
 import time
 from datetime import datetime, timezone
 from urllib.error import HTTPError
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 from urllib.request import Request, urlopen
 
 # 설정 (채널 ID: 남궁혁)
@@ -139,7 +140,23 @@ def fetch_platform_status(platform_key):
     }
 
 
-def send_discord(
+def _build_webhook_url(base_url, wait=True, thread_id=None):
+    parts = urlsplit(base_url)
+    query = dict(parse_qsl(parts.query))
+    if wait:
+        query["wait"] = "true"
+    if thread_id:
+        query["thread_id"] = str(thread_id)
+    return urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(query), parts.fragment))
+
+
+def _build_forum_thread_name(stream_title=None, fallback="남궁혁 방송시작!"):
+    date_text = datetime.now().strftime("%Y-%m-%d")
+    body = (stream_title or "").strip() or fallback
+    return f"{date_text} {body}"[:100]
+
+
+def post_discord(
     title,
     description,
     color,
@@ -148,11 +165,12 @@ def send_discord(
     new_title=None,
     content=None,
     plain_text=False,
-    link_value=None,
+    thread_id=None,
+    thread_name=None,
 ):
     if not DISCORD_WEBHOOK_URL:
         print("       >> [Discord] DISCORD_WEBHOOK_URL 환경변수가 설정되지 않아 전송할 수 없습니다.")
-        return False
+        return False, None
 
     fields = []
 
@@ -162,12 +180,6 @@ def send_discord(
     if old_title is not None:
         fields.append({"name": "이전 제목", "value": str(old_title), "inline": False})
 
-    fields.append({
-        "name": "방송 링크",
-        "value": link_value or f"[치지직 바로가기](https://chzzk.naver.com/live/{CHANNEL_ID})",
-        "inline": False
-    })
-
     embed = {
         "title": title,
         "description": description,
@@ -176,16 +188,21 @@ def send_discord(
         "footer": {"text": "치지직 · 유튜브 실시간 감지기"},
         "timestamp": datetime.now(timezone.utc).isoformat()
     }
+    if plain_text and content is not None:
+        message = {"content": content}
+    else:
+        message = {"embeds": [embed]}
+        if content is not None:
+            message["content"] = content
+
+    if thread_name and not thread_id:
+        message["thread_name"] = str(thread_name)[:100]
+
+    target_url = _build_webhook_url(DISCORD_WEBHOOK_URL, wait=True, thread_id=thread_id)
     try:
-        if plain_text and content is not None:
-            message = {"content": content}
-        else:
-            message = {"embeds": [embed]}
-            if content is not None:
-                message["content"] = content
         payload = json.dumps(message).encode("utf-8")
         request = Request(
-            DISCORD_WEBHOOK_URL,
+            target_url,
             data=payload,
             headers={
                 **HEADERS,
@@ -195,19 +212,66 @@ def send_discord(
             method="POST"
         )
         with urlopen(request, timeout=10) as res:
+            raw_body = res.read().decode("utf-8", errors="replace")
             if res.status in (200, 204):
+                created_thread_id = thread_id
+                if raw_body:
+                    try:
+                        res_data = json.loads(raw_body)
+                        if isinstance(res_data, dict):
+                            created_thread_id = res_data.get("channel_id") or res_data.get("id") or created_thread_id
+                    except json.JSONDecodeError:
+                        pass
                 print("       >> [Discord] 알림 전송 완료!")
-                return True
-            else:
-                print(f"       >> [Discord] 전송 실패 (HTTP {res.status})")
-                return False
+                return True, created_thread_id
+            print(f"       >> [Discord] 전송 실패 (HTTP {res.status})")
+            return False, None
     except HTTPError as e:
         detail = e.read().decode("utf-8", errors="replace")
+        if thread_name and not thread_id and "220003" in detail:
+            print("       >> [Discord] 포럼 채널 웹훅이 아닙니다(220003). 일반 채널 전송으로 대체합니다.")
+            return post_discord(
+                title=title,
+                description=description,
+                color=color,
+                channel_name=channel_name,
+                old_title=old_title,
+                new_title=new_title,
+                content=content,
+                plain_text=plain_text,
+            )
         print(f"       >> [Discord] 전송 실패 (HTTP {e.code}): {detail}")
-        return False
+        return False, None
     except Exception as e:
         print(f"       >> [Discord] 전송 실패: {e}")
-        return False
+        return False, None
+
+
+def send_discord(
+    title,
+    description,
+    color,
+    channel_name,
+    old_title=None,
+    new_title=None,
+    content=None,
+    plain_text=False,
+    thread_id=None,
+    thread_name=None,
+):
+    ok, _ = post_discord(
+        title=title,
+        description=description,
+        color=color,
+        channel_name=channel_name,
+        old_title=old_title,
+        new_title=new_title,
+        content=content,
+        plain_text=plain_text,
+        thread_id=thread_id,
+        thread_name=thread_name,
+    )
+    return ok
 
 
 def build_broadcast_summary(broadcast_date, titles):
@@ -263,17 +327,22 @@ def send_manual_title_change(monitor_state=None):
         print("새 제목이 비어 있어 전송하지 않았습니다.")
         return
 
-    sent = send_discord(
+    active_thread_id = monitor_state.get("thread_id") if monitor_state is not None else None
+    sent, created_thread_id = post_discord(
         title="📢 방송 제목 변경!",
         description="방송 제목이 변경되었습니다. (수동 전송)",
         color=5814783,
         channel_name="남궁혁",
         old_title=old_title or None,
-        new_title=new_title
+        new_title=new_title,
+        thread_id=active_thread_id,
+        thread_name=None if active_thread_id else _build_forum_thread_name(new_title, "수동 방송 제목 변경"),
     )
     if sent and monitor_state is not None:
         with monitor_state["lock"]:
             monitor_state["last_title"] = new_title
+            if created_thread_id and not monitor_state.get("thread_id"):
+                monitor_state["thread_id"] = created_thread_id
             if new_title and new_title not in monitor_state["broadcast_titles"]:
                 monitor_state["broadcast_titles"].append(new_title)
             monitor_state["same_title_count"] = 0
@@ -330,10 +399,6 @@ PLATFORMS = (
 )
 
 
-def _format_link(label, url):
-    return f"[{label} 바로가기]({url})"
-
-
 def _record_title(broadcast_titles, monitor_state, title):
     if not title:
         return
@@ -364,6 +429,7 @@ def main():
         "last_title": None,
         "broadcast_titles": [],
         "same_title_count": 0,
+        "thread_id": None,
         "lock": threading.Lock(),
     }
     threading.Thread(target=manual_hotkey_listener, args=(monitor_state,), daemon=True).start()
@@ -380,6 +446,7 @@ def main():
     }
 
     same_title_count = 0
+    thread_id = None
     broadcast_date = None
     broadcast_titles = []
     wait_started_at = time.monotonic()
@@ -390,6 +457,8 @@ def main():
             if monitor_state["last_title"] is not None:
                 states["chzzk"]["last_title"] = monitor_state["last_title"]
             same_title_count = monitor_state["same_title_count"]
+            if monitor_state["thread_id"] is not None:
+                thread_id = monitor_state["thread_id"]
 
         now = datetime.now().strftime("%H:%M:%S")
         activity_this_cycle = False
@@ -419,7 +488,6 @@ def main():
             elif status == "OPEN":
                 state["is_open"] = True
                 state["watch_url"] = watch_url
-                link_value = _format_link(label, watch_url)
 
                 if not state["was_open"]:
                     state["was_open"] = True
@@ -429,14 +497,19 @@ def main():
                     _record_title(broadcast_titles, monitor_state, current_title)
                     now_full = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
                     print(f"\n[{now_full}] ★ {label} 방송 시작 감지! ★ [{channel_name}] {current_title}")
-                    send_discord(
+                    ok, created_thread_id = post_discord(
                         title=f"{cfg['start_emoji']} 남궁혁 방송시작! ({label})",
                         description="사관봇이 일하는 중입니다 💪",
                         color=5763719,  # 초록색
                         channel_name=channel_name,
                         new_title=current_title,
-                        link_value=link_value,
+                        thread_id=thread_id,
+                        thread_name=None if thread_id else _build_forum_thread_name(current_title),
                     )
+                    if ok and created_thread_id and not thread_id:
+                        thread_id = created_thread_id
+                        with monitor_state["lock"]:
+                            monitor_state["thread_id"] = thread_id
                     state["last_title"] = current_title
                     if key == "chzzk":
                         with monitor_state["lock"]:
@@ -449,14 +522,14 @@ def main():
                     print(f"\n[{now_full}] ★ {label} 방송 제목 변동 감지! ★")
                     print(f"       [이전] {state['last_title']}")
                     print(f"       [변경] {current_title}")
-                    send_discord(
+                    post_discord(
                         title=f"📢 방송 제목 변경! ({label})",
                         description="방송 제목이 변경되었습니다.",
                         color=5814783,  # 보라색
                         channel_name=channel_name,
                         old_title=state["last_title"],
                         new_title=current_title,
-                        link_value=link_value,
+                        thread_id=thread_id,
                     )
                     state["last_title"] = current_title
                     if key == "chzzk":
@@ -472,39 +545,25 @@ def main():
             if any_open:
                 for cfg, state in closed_this_cycle:
                     print(f"\n[{now_full}] {cfg['label']} 방송이 종료되었습니다. (다른 플랫폼 감시 계속)")
-                    send_discord(
-                        title=f"📴 방송 종료 ({cfg['label']})",
-                        description=f"{cfg['label']} 방송이 종료되었습니다.",
-                        color=9807270,  # 회색
-                        channel_name=state["channel_name"],
-                        link_value=_format_link(cfg["label"], state["watch_url"]),
-                    )
             else:
                 print(f"\n[{now_full}] 방송이 종료되었습니다. 감시를 종료합니다.")
-                end_summary = build_replay_summary(broadcast_date, broadcast_titles, None)
-                for idx, (cfg, state) in enumerate(closed_this_cycle):
-                    is_last = idx == len(closed_this_cycle) - 1
-                    send_discord(
-                        title=f"📴 방송 종료 ({cfg['label']})",
-                        description="방송이 종료되었습니다.",
-                        color=9807270,  # 회색
-                        channel_name=state["channel_name"],
-                        content=end_summary if is_last else None,
-                        link_value=_format_link(cfg["label"], state["watch_url"]),
-                    )
                 if states["chzzk"]["was_open"]:
                     print("방송 종료 1시간 후 치지직 다시보기 요약을 전송합니다.")
                     time.sleep(3600)
                     replay_url = get_replay_url(broadcast_date)
-                    summary = build_replay_summary(broadcast_date, broadcast_titles, replay_url)
-                    send_discord(
-                        title="📼 당일 라이브 다시보기",
-                        description="방송 제목 기록과 다시보기 링크입니다.",
-                        color=9807270,
-                        channel_name=states["chzzk"]["channel_name"],
-                        content=summary,
-                        plain_text=True,
-                    )
+                else:
+                    replay_url = None
+                summary = build_replay_summary(broadcast_date, broadcast_titles, replay_url)
+                post_discord(
+                    title="📼 당일 라이브 다시보기",
+                    description="방송 제목 기록과 다시보기 링크입니다.",
+                    color=9807270,
+                    channel_name="남궁혁",
+                    content=summary,
+                    plain_text=True,
+                    thread_id=thread_id,
+                    thread_name=None if thread_id else _build_forum_thread_name(fallback="당일 라이브 다시보기"),
+                )
                 sys.exit(0)
 
         if any_open:
@@ -525,18 +584,13 @@ def main():
 
                 if same_title_count >= SAME_TITLE_LIMIT:
                     print(f"\n[{now}] 동일 제목이 {SAME_TITLE_LIMIT}회 감지되어 1시간 동안 대기합니다.")
-                    active_links = " / ".join(
-                        _format_link(cfg["label"], states[cfg["key"]]["watch_url"])
-                        for cfg in PLATFORMS
-                        if states[cfg["key"]]["is_open"]
-                    )
-                    send_discord(
+                    post_discord(
                         title="⏳ 잠시 휴식 중",
                         description=f"동일한 제목으로 {SAME_TITLE_LIMIT}번 감지되어 1시간 동안 감지를 일시 중단합니다.",
                         color=15844367,  # 주황색
                         channel_name="남궁혁",
                         new_title=active_summary,
-                        link_value=active_links,
+                        thread_id=thread_id,
                     )
                     time.sleep(3600)
                     same_title_count = 0
@@ -552,15 +606,12 @@ def main():
             else:
                 now_full = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
                 print(f"[{now_full}] {INITIAL_WAIT_MINUTES}분 동안 방송이 시작되지 않아 프로그램을 종료합니다.")
-                combined_links = " / ".join(
-                    _format_link(cfg["label"], cfg["default_url"]) for cfg in PLATFORMS
-                )
-                send_discord(
+                post_discord(
                     title="📴 현재 방송이 진행중이 아닙니다.",
                     description=f"{INITIAL_WAIT_MINUTES}분 동안 치지직·유튜브 방송이 시작되지 않아 감지기를 종료합니다.",
                     color=9807270,  # 회색
                     channel_name="남궁혁",
-                    link_value=combined_links,
+                    thread_name=_build_forum_thread_name(fallback="방송 미진행"),
                 )
                 sys.exit(0)
 
