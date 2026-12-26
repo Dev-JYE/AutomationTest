@@ -3,7 +3,7 @@ import os
 import sys
 import threading
 import time
-from datetime import datetime, timezone
+from datetime import datetime
 from urllib.error import HTTPError
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 from urllib.request import Request, urlopen
@@ -182,12 +182,11 @@ def post_discord(
 
     embed = {
         "title": title,
-        "description": description,
         "color": color,
         "fields": fields,
-        "footer": {"text": "치지직 · 유튜브 실시간 감지기"},
-        "timestamp": datetime.now(timezone.utc).isoformat()
     }
+    if description:
+        embed["description"] = description
     if plain_text and content is not None:
         message = {"content": content}
     else:
@@ -277,7 +276,7 @@ def send_discord(
 def build_broadcast_summary(broadcast_date, titles):
     date_text = broadcast_date.strftime("%Y-%m-%d")
     title_text = " [br] ".join(titles) if titles else "(제목 기록 없음)"
-    return f"**||** {date_text} **||** {title_text} **||** - **||** - **||** {{replay}} **||**"
+    return f"|| {date_text} || {title_text} || - || - || {{replay}} ||"
 
 
 def get_replay_url(broadcast_date):
@@ -308,11 +307,12 @@ def get_replay_url(broadcast_date):
 
 def build_replay_summary(broadcast_date, titles, replay_url):
     if replay_url:
-        replay_target = replay_url.replace("https://", "https\\://")
-        replay = f"[[{replay_target}|[[파일:치지직 아이콘.svg|width=17]]]]"
+        replay = f"[[{replay_url}|[[파일:치지직 아이콘.svg|width=17]]]]"
     else:
         replay = "-"
-    return build_broadcast_summary(broadcast_date, titles).replace("{replay}", replay)
+    row = build_broadcast_summary(broadcast_date, titles).replace("{replay}", replay)
+    safe_row = row.replace("```", "`\u200b``")
+    return f"```\n{safe_row}\n```"
 
 
 def send_manual_title_change(monitor_state=None):
@@ -499,7 +499,7 @@ def main():
                     print(f"\n[{now_full}] ★ {label} 방송 시작 감지! ★ [{channel_name}] {current_title}")
                     ok, created_thread_id = post_discord(
                         title=f"{cfg['start_emoji']} 남궁혁 방송시작! ({label})",
-                        description="사관봇이 일하는 중입니다 💪",
+                        description=None,
                         color=5763719,  # 초록색
                         channel_name=channel_name,
                         new_title=current_title,
